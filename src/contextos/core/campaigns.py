@@ -5,6 +5,7 @@ import statistics
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from ..identity import IdentityScope
+from ..storage.json_file import atomic_write_json, load_json_typed
 
 class CampaignManager:
     """
@@ -18,17 +19,11 @@ class CampaignManager:
         self.campaigns: Dict[str, Dict[str, Any]] = self._load()
 
     def _load(self) -> Dict[str, Dict[str, Any]]:
-        if self.file_path.exists():
-            try:
-                with open(self.file_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return {}
-        return {}
+        data = load_json_typed(self.file_path, dict)
+        return data if data is not None else {}
 
     def _save(self):
-        with open(self.file_path, "w", encoding="utf-8") as f:
-            json.dump(self.campaigns, f, indent=2)
+        atomic_write_json(self.file_path, self.campaigns)
 
     def create_campaign(
         self,
@@ -130,12 +125,9 @@ class ContextCanary:
         self.high_latency_window_violations: int = self.state.get("high_latency_window_violations", 0)
 
     def _load(self) -> Dict[str, Any]:
-        if self.file_path.exists():
-            try:
-                with open(self.file_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
+        loaded = load_json_typed(self.file_path, dict)
+        if loaded is not None:
+            return loaded
         return {
             "current_stage": 1,
             "fresh_stage_turns": 0,
@@ -150,8 +142,7 @@ class ContextCanary:
     def _save(self):
         self.state["rolling_history"] = self.rolling_history[-200:]
         self.state["high_latency_window_violations"] = self.high_latency_window_violations
-        with open(self.file_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=2)
+        atomic_write_json(self.file_path, self.state)
 
     @staticmethod
     def is_session_assigned_to_canary(
@@ -173,13 +164,7 @@ class ContextCanary:
         return bucket < traffic_pct
 
     def log_incident(self, reason: str, metrics: Dict[str, Any]):
-        incidents = []
-        if self.incidents_path.exists():
-            try:
-                with open(self.incidents_path, "r", encoding="utf-8") as f:
-                    incidents = json.load(f)
-            except Exception:
-                incidents = []
+        incidents = load_json_typed(self.incidents_path, list) or []
 
         incident = {
             "incident_id": f"INC-{int(time.time()*1000)}",
@@ -190,8 +175,7 @@ class ContextCanary:
             "metrics": metrics
         }
         incidents.append(incident)
-        with open(self.incidents_path, "w", encoding="utf-8") as f:
-            json.dump(incidents, f, indent=2)
+        atomic_write_json(self.incidents_path, incidents)
 
     def record_eligible_turn(self, metrics: Dict[str, Any]) -> bool:
         """
