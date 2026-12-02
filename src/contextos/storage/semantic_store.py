@@ -197,15 +197,21 @@ class SemanticStore:
                 (now, now, new_assertion_id, old_assertion_id)
             )
 
-    def record_closed_branch(self, decision_id: str, rejected_option: str, rationale: str, condition_to_reopen: str):
+    def record_closed_branch(self, decision_id: str, rejected_option: str, rationale: str, condition_to_reopen: str,
+                             identity: Optional[IdentityScope] = None):
         now = time.time()
         aid = f"REJ-{decision_id}"
+        # Without an identity the row keeps the schema defaults (legacy behaviour).
+        ident = ((identity.runtime_id, identity.workspace_id, identity.project_id,
+                  identity.runtime_id, identity.session_id, identity.agent_id)
+                 if identity else ("codex", "default", "default", "codex", "default", "main"))
         with self._get_conn() as conn:
             conn.execute(
                 """INSERT OR REPLACE INTO assertions 
-                   (assertion_id, kind, subject, predicate, object, status, confidence, decision_rationale, closed_branch_condition, observed_at, created_at)
-                   VALUES (?, 'decision', ?, 'rejected_option', ?, 'rejected', 1.0, ?, ?, ?, ?)""",
-                (aid, decision_id, rejected_option, rationale, condition_to_reopen, now, now)
+                   (assertion_id, kind, subject, predicate, object, status, confidence, decision_rationale, closed_branch_condition, observed_at, created_at,
+                    runtime_id, workspace_id, project_id, producer_runtime, origin_session, origin_agent)
+                   VALUES (?, 'decision', ?, 'rejected_option', ?, 'rejected', 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (aid, decision_id, rejected_option, rationale, condition_to_reopen, now, now, *ident)
             )
         return aid
 
