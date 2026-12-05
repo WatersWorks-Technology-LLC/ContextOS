@@ -5,7 +5,7 @@ import statistics
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from ..identity import IdentityScope
-from ..storage.json_file import atomic_write_json, load_json_typed
+from ..storage.json_file import atomic_write_json, load_json_typed, file_lock
 
 class CampaignManager:
     """
@@ -34,6 +34,11 @@ class CampaignManager:
     ) -> Dict[str, Any]:
         if identity is None:
             raise ValueError("IdentityScope is required for new campaigns")
+        with file_lock(self.file_path):
+            self.campaigns = self._load()
+            return self._create_unlocked(name, identity, target_turns, competitors)
+
+    def _create_unlocked(self, name, identity, target_turns: int = 500, competitors=None):
         campaign = {
             "campaign_id": f"CMP-{name}",
             "name": name,
@@ -60,31 +65,33 @@ class CampaignManager:
         if identity is None:
             raise ValueError("IdentityScope is required for campaign observations")
         campaign_key = f"{identity.runtime_id}:{identity.workspace_id}:{identity.project_id}:{name}"
-        if campaign_key not in self.campaigns:
-            self.create_campaign(name, identity=identity)
+        with file_lock(self.file_path):
+            # Reload so updates from other processes are not overwritten.
+            self.campaigns = self._load()
+            if campaign_key not in self.campaigns:
+                self._create_unlocked(name, identity)
+            c = self.campaigns[campaign_key]
+            if (c.get("runtime_id"), c.get("workspace_id"), c.get("project_id")) != (
+                    identity.runtime_id, identity.workspace_id, identity.project_id):
+                return
+            if c["status"] != "RUNNING":
+                return
 
-        c = self.campaigns[campaign_key]
-        if (c.get("runtime_id"), c.get("workspace_id"), c.get("project_id")) != (
-                identity.runtime_id, identity.workspace_id, identity.project_id):
-            return
-        if c["status"] != "RUNNING":
-            return
+            c["completed_turns"] += 1
+            c["updated_at"] = time.time()
+            c.setdefault("observations", []).append({
+                **identity.as_dict(),
+                "strategy": winner_strategy, "score_delta": score_delta, "timestamp": c["updated_at"],
+                "identity_confidence": "observed", "details": details or {}
+            })
+            c["leader_so_far"] = winner_strategy if winner_strategy in c["competitors"] else None
+            c["confidence"] = round(min(0.999, 0.50 + (c["completed_turns"] / (c["target_turns"] * 2.0))), 3)
 
-        c["completed_turns"] += 1
-        c["updated_at"] = time.time()
-        c.setdefault("observations", []).append({
-            **identity.as_dict(),
-            "strategy": winner_strategy, "score_delta": score_delta, "timestamp": c["updated_at"],
-            "identity_confidence": "observed", "details": details or {}
-        })
-        c["leader_so_far"] = winner_strategy if winner_strategy in c["competitors"] else None
-        c["confidence"] = round(min(0.999, 0.50 + (c["completed_turns"] / (c["target_turns"] * 2.0))), 3)
+            if c["completed_turns"] >= c["target_turns"]:
+                c["status"] = "COMPLETE"
+                c["completed_at"] = time.time()
 
-        if c["completed_turns"] >= c["target_turns"]:
-            c["status"] = "COMPLETE"
-            c["completed_at"] = time.time()
-
-        self._save()
+            self._save()
 
     def get_campaign(self, name: str, identity: Optional[IdentityScope] = None) -> Optional[Dict[str, Any]]:
         if identity:
@@ -164,8 +171,6 @@ class ContextCanary:
         return bucket < traffic_pct
 
     def log_incident(self, reason: str, metrics: Dict[str, Any]):
-        incidents = load_json_typed(self.incidents_path, list) or []
-
         incident = {
             "incident_id": f"INC-{int(time.time()*1000)}",
             "timestamp": time.time(),
@@ -174,8 +179,10 @@ class ContextCanary:
             "reason": reason,
             "metrics": metrics
         }
-        incidents.append(incident)
-        atomic_write_json(self.incidents_path, incidents)
+        with file_lock(self.incidents_path):
+            incidents = load_json_typed(self.incidents_path, list) or []
+            incidents.append(incident)
+            atomic_write_json(self.incidents_path, incidents)
 
     def record_eligible_turn(self, metrics: Dict[str, Any]) -> bool:
         """

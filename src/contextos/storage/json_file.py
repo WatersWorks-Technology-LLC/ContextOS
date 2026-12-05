@@ -1,4 +1,6 @@
 """Shared JSON loading for small file-backed stores."""
+import contextlib
+import fcntl
 import json
 import os
 import tempfile
@@ -47,3 +49,15 @@ def atomic_write_json(path: Path, data: Any) -> None:
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    """Exclusive inter-process lock on ``<path>.lock`` for read-modify-write cycles."""
+    lock_path = path.with_name(path.name + ".lock")
+    with open(lock_path, "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
