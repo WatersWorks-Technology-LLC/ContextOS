@@ -3,7 +3,7 @@ import math
 import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional
-from ..storage.json_file import atomic_write_json, load_json_typed
+from ..storage.json_file import atomic_write_json, file_lock, load_json_typed
 
 class AutonomousExperimentRunner:
     """
@@ -64,7 +64,7 @@ class AutonomousExperimentRunner:
         utility_score = round((f_factor * q_factor * s_factor * compression_ratio) / (1.0 + latency_sec), 3)
 
         metric_record = {
-            "turn_id": self.current_turn_index + 1,
+            "turn_id": 0,
             "timestamp": time.time(),
             "strategy_name": strategy_name,
             "delivered_tokens": token_count,
@@ -80,9 +80,14 @@ class AutonomousExperimentRunner:
         metric_record.update(identity)
         metric_record["identity_confidence"] = "observed"
 
-        self.history.append(metric_record)
-        self.current_turn_index += 1
-        self._save()
+        # Read-modify-write under an inter-process lock so concurrent runners
+        # sharing experiments.json do not drop each other's observations.
+        with file_lock(self.file_path):
+            self.history = self._load()
+            metric_record["turn_id"] = len(self.history) + 1
+            self.history.append(metric_record)
+            self.current_turn_index = len(self.history)
+            self._save()
         return metric_record
 
     def get_strategy_scores(self) -> Dict[str, Dict[str, Any]]:
