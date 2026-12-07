@@ -1,5 +1,7 @@
+import hashlib
 import sqlite3
 import json
+import uuid
 import time
 from pathlib import Path
 from typing import List, Dict, Any, Optional
@@ -196,15 +198,26 @@ class SemanticStore:
                 (now, now, new_assertion_id, old_assertion_id)
             )
 
-    def record_closed_branch(self, decision_id: str, rejected_option: str, rationale: str, condition_to_reopen: str):
+    def record_closed_branch(self, decision_id: str, rejected_option: str, rationale: str, condition_to_reopen: str,
+                             identity: Optional[IdentityScope] = None):
         now = time.time()
+        # Namespace the id by identity so identical decision ids from different
+        # workspaces/projects/sessions cannot INSERT OR REPLACE each other.
         aid = f"REJ-{decision_id}"
+        if identity is not None:
+            digest = hashlib.sha256(identity.key().encode("utf-8")).hexdigest()[:12]
+            aid = f"REJ-{digest}-{decision_id}"
+        # Without an identity the row keeps the schema defaults (legacy behaviour).
+        ident = ((identity.runtime_id, identity.workspace_id, identity.project_id,
+                  identity.runtime_id, identity.session_id, identity.agent_id)
+                 if identity else ("codex", "default", "default", "codex", "default", "main"))
         with self._get_conn() as conn:
             conn.execute(
                 """INSERT OR REPLACE INTO assertions 
-                   (assertion_id, kind, subject, predicate, object, status, confidence, decision_rationale, closed_branch_condition, observed_at, created_at)
-                   VALUES (?, 'decision', ?, 'rejected_option', ?, 'rejected', 1.0, ?, ?, ?, ?)""",
-                (aid, decision_id, rejected_option, rationale, condition_to_reopen, now, now)
+                   (assertion_id, kind, subject, predicate, object, status, confidence, decision_rationale, closed_branch_condition, observed_at, created_at,
+                    runtime_id, workspace_id, project_id, producer_runtime, origin_session, origin_agent)
+                   VALUES (?, 'decision', ?, 'rejected_option', ?, 'rejected', 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (aid, decision_id, rejected_option, rationale, condition_to_reopen, now, now, *ident)
             )
         return aid
 
@@ -263,10 +276,13 @@ class SemanticStore:
 
     def search_assertions(self, keyword: str, limit: int = 20,
                           identity: Optional[IdentityScope] = None) -> List[Dict[str, Any]]:
-        pattern = f"%{keyword}%"
+        # Escape LIKE metacharacters so "%" / "_" in the keyword match literally.
+        escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
         clause, params = self._identity_filter(identity)
         query = """SELECT * FROM assertions
-                   WHERE (assertion_id = ? OR subject LIKE ? OR predicate LIKE ? OR object LIKE ? OR decision_rationale LIKE ?)
+                   WHERE (assertion_id = ? OR subject LIKE ? ESCAPE '\\' OR predicate LIKE ? ESCAPE '\\'
+                          OR object LIKE ? ESCAPE '\\' OR decision_rationale LIKE ? ESCAPE '\\')
                    AND """ + clause + " ORDER BY created_at DESC LIMIT ?"
         with self._get_conn() as conn:
             rows = conn.execute(query, [keyword, pattern, pattern, pattern, pattern, *params, limit]).fetchall()

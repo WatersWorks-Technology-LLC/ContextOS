@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-brightgreen.svg)](pyproject.toml)
-[![Build Status](https://img.shields.io/badge/tests-43%20passed-success.svg)](tests/)
+[![Build Status](https://img.shields.io/badge/tests-95%20passed-success.svg)](tests/)
 [![Antigravity Certified](https://img.shields.io/badge/Antigravity-1.0.0-purple.svg)](ContextOS_MASTER_SPEC.md)
 
 ContextOS is a domain-independent semantic memory system and context compiler designed for autonomous AI agent runtimes (**Codex**, **Claude Code**, **Antigravity**, and **OpenClaw**). Rather than injecting raw, uncompressed chat transcripts or relying solely on unbounded vector stores, ContextOS compiles the **smallest trustworthy working world-model** necessary for an agent's immediate task.
@@ -46,7 +46,7 @@ ContextOS transforms raw interaction streams into verifiable assertions, managin
 
 ![AI Agent Memory Lifecycle](docs/assets/contextos_memory_lifecycle.jpg)
 
-1. **Event Sourcing Log**: All incoming prompts and tool outputs are recorded in an append-only, SHA-256 content-addressed JSONL event store.
+1. **Event Sourcing Log**: All incoming prompts and tool outputs are recorded in an append-only JSONL event store (each event gets a random UUID-based `EVT-` id; events are not content-hashed).
 2. **Semantic Assertion Extraction**: Local Ollama coprocessor extracts structured assertions (`subject`, `predicate`, `object`, `kind`, `confidence`).
 3. **Assertion Promotion**: Session facts verified as project invariants are promoted to the shared store via `promote_assertion` with origin metadata preserved.
 4. **Temporal Validity & Versioning**: Assertions track `observed_at`, `valid_from`, and `valid_until` timestamps. Deprecated facts are marked `status = 'superseded'` via `supersede_assertion`.

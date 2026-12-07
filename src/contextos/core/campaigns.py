@@ -1,3 +1,4 @@
+import contextlib
 import json
 import time
 import hashlib
@@ -5,6 +6,7 @@ import statistics
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from ..identity import IdentityScope
+from ..storage.json_file import atomic_write_json, load_json_typed, file_lock
 
 class CampaignManager:
     """
@@ -18,17 +20,11 @@ class CampaignManager:
         self.campaigns: Dict[str, Dict[str, Any]] = self._load()
 
     def _load(self) -> Dict[str, Dict[str, Any]]:
-        if self.file_path.exists():
-            try:
-                with open(self.file_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return {}
-        return {}
+        data = load_json_typed(self.file_path, dict)
+        return data if data is not None else {}
 
     def _save(self):
-        with open(self.file_path, "w", encoding="utf-8") as f:
-            json.dump(self.campaigns, f, indent=2)
+        atomic_write_json(self.file_path, self.campaigns)
 
     def create_campaign(
         self,
@@ -39,6 +35,11 @@ class CampaignManager:
     ) -> Dict[str, Any]:
         if identity is None:
             raise ValueError("IdentityScope is required for new campaigns")
+        with file_lock(self.file_path):
+            self.campaigns = self._load()
+            return self._create_unlocked(name, identity, target_turns, competitors)
+
+    def _create_unlocked(self, name, identity, target_turns: int = 500, competitors=None):
         campaign = {
             "campaign_id": f"CMP-{name}",
             "name": name,
@@ -65,31 +66,33 @@ class CampaignManager:
         if identity is None:
             raise ValueError("IdentityScope is required for campaign observations")
         campaign_key = f"{identity.runtime_id}:{identity.workspace_id}:{identity.project_id}:{name}"
-        if campaign_key not in self.campaigns:
-            self.create_campaign(name, identity=identity)
+        with file_lock(self.file_path):
+            # Reload so updates from other processes are not overwritten.
+            self.campaigns = self._load()
+            if campaign_key not in self.campaigns:
+                self._create_unlocked(name, identity)
+            c = self.campaigns[campaign_key]
+            if (c.get("runtime_id"), c.get("workspace_id"), c.get("project_id")) != (
+                    identity.runtime_id, identity.workspace_id, identity.project_id):
+                return
+            if c["status"] != "RUNNING":
+                return
 
-        c = self.campaigns[campaign_key]
-        if (c.get("runtime_id"), c.get("workspace_id"), c.get("project_id")) != (
-                identity.runtime_id, identity.workspace_id, identity.project_id):
-            return
-        if c["status"] != "RUNNING":
-            return
+            c["completed_turns"] += 1
+            c["updated_at"] = time.time()
+            c.setdefault("observations", []).append({
+                **identity.as_dict(),
+                "strategy": winner_strategy, "score_delta": score_delta, "timestamp": c["updated_at"],
+                "identity_confidence": "observed", "details": details or {}
+            })
+            c["leader_so_far"] = winner_strategy if winner_strategy in c["competitors"] else None
+            c["confidence"] = round(min(0.999, 0.50 + (c["completed_turns"] / (c["target_turns"] * 2.0))), 3)
 
-        c["completed_turns"] += 1
-        c["updated_at"] = time.time()
-        c.setdefault("observations", []).append({
-            **identity.as_dict(),
-            "strategy": winner_strategy, "score_delta": score_delta, "timestamp": c["updated_at"],
-            "identity_confidence": "observed", "details": details or {}
-        })
-        c["leader_so_far"] = winner_strategy if winner_strategy in c["competitors"] else None
-        c["confidence"] = round(min(0.999, 0.50 + (c["completed_turns"] / (c["target_turns"] * 2.0))), 3)
+            if c["completed_turns"] >= c["target_turns"]:
+                c["status"] = "COMPLETE"
+                c["completed_at"] = time.time()
 
-        if c["completed_turns"] >= c["target_turns"]:
-            c["status"] = "COMPLETE"
-            c["completed_at"] = time.time()
-
-        self._save()
+            self._save()
 
     def get_campaign(self, name: str, identity: Optional[IdentityScope] = None) -> Optional[Dict[str, Any]]:
         if identity:
@@ -125,17 +128,36 @@ class ContextCanary:
         self.file_path = data_dir / filename
         self.incidents_path = data_dir / "incidents.json"
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock_depth = 0
         self.state: Dict[str, Any] = self._load()
         self.rolling_history: List[Dict[str, Any]] = self.state.get("rolling_history", [])
         self.high_latency_window_violations: int = self.state.get("high_latency_window_violations", 0)
 
-    def _load(self) -> Dict[str, Any]:
-        if self.file_path.exists():
+    @contextlib.contextmanager
+    def _transaction(self):
+        """Hold the inter-process lock across reload-mutate-save (re-entrant),
+        so concurrent processes don't overwrite each other's canary state."""
+        if self._lock_depth:
+            self._lock_depth += 1
             try:
-                with open(self.file_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
+        with file_lock(self.file_path):
+            self._lock_depth = 1
+            try:
+                self.state = self._load()
+                self.rolling_history = self.state.get("rolling_history", [])
+                self.high_latency_window_violations = self.state.get("high_latency_window_violations", 0)
+                yield
+            finally:
+                self._lock_depth = 0
+
+    def _load(self) -> Dict[str, Any]:
+        loaded = load_json_typed(self.file_path, dict)
+        if loaded is not None:
+            return loaded
         return {
             "current_stage": 1,
             "fresh_stage_turns": 0,
@@ -150,8 +172,7 @@ class ContextCanary:
     def _save(self):
         self.state["rolling_history"] = self.rolling_history[-200:]
         self.state["high_latency_window_violations"] = self.high_latency_window_violations
-        with open(self.file_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=2)
+        atomic_write_json(self.file_path, self.state)
 
     @staticmethod
     def is_session_assigned_to_canary(
@@ -173,14 +194,6 @@ class ContextCanary:
         return bucket < traffic_pct
 
     def log_incident(self, reason: str, metrics: Dict[str, Any]):
-        incidents = []
-        if self.incidents_path.exists():
-            try:
-                with open(self.incidents_path, "r", encoding="utf-8") as f:
-                    incidents = json.load(f)
-            except Exception:
-                incidents = []
-
         incident = {
             "incident_id": f"INC-{int(time.time()*1000)}",
             "timestamp": time.time(),
@@ -189,11 +202,16 @@ class ContextCanary:
             "reason": reason,
             "metrics": metrics
         }
-        incidents.append(incident)
-        with open(self.incidents_path, "w", encoding="utf-8") as f:
-            json.dump(incidents, f, indent=2)
+        with file_lock(self.incidents_path):
+            incidents = load_json_typed(self.incidents_path, list) or []
+            incidents.append(incident)
+            atomic_write_json(self.incidents_path, incidents)
 
     def record_eligible_turn(self, metrics: Dict[str, Any]) -> bool:
+        with self._transaction():
+            return self._record_eligible_turn_locked(metrics)
+
+    def _record_eligible_turn_locked(self, metrics: Dict[str, Any]) -> bool:
         """
         Evaluates turn metrics against unified SLOs:
         - Instant Failures: critical_fidelity < 1.0, critical_provenance < 1.0, workspace_leaks > 0, catastrophic_errors > 0.
@@ -249,6 +267,10 @@ class ContextCanary:
         return True
 
     def promote_stage(self) -> Tuple[bool, str]:
+        with self._transaction():
+            return self._promote_stage_locked()
+
+    def _promote_stage_locked(self) -> Tuple[bool, str]:
         curr = self.state["current_stage"]
         if curr >= 5:
             return False, "Already at maximum Stage 5 (100% Production Default)."
@@ -266,6 +288,10 @@ class ContextCanary:
         return True, f"Promoted to Stage {curr + 1} ({self.CANARY_STAGES[curr + 1]['name']})."
 
     def trigger_rollback(self, reason: str, metrics: Optional[Dict[str, Any]] = None):
+        with self._transaction():
+            self._trigger_rollback_locked(reason, metrics)
+
+    def _trigger_rollback_locked(self, reason: str, metrics: Optional[Dict[str, Any]] = None):
         self.log_incident(reason, metrics or {})
         self.state["current_stage"] = 0
         self.state["fresh_stage_turns"] = 0
