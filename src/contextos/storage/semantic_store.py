@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 import json
 import uuid
@@ -200,7 +201,12 @@ class SemanticStore:
     def record_closed_branch(self, decision_id: str, rejected_option: str, rationale: str, condition_to_reopen: str,
                              identity: Optional[IdentityScope] = None):
         now = time.time()
+        # Namespace the id by identity so identical decision ids from different
+        # workspaces/projects/sessions cannot INSERT OR REPLACE each other.
         aid = f"REJ-{decision_id}"
+        if identity is not None:
+            digest = hashlib.sha256(identity.key().encode("utf-8")).hexdigest()[:12]
+            aid = f"REJ-{digest}-{decision_id}"
         # Without an identity the row keeps the schema defaults (legacy behaviour).
         ident = ((identity.runtime_id, identity.workspace_id, identity.project_id,
                   identity.runtime_id, identity.session_id, identity.agent_id)
