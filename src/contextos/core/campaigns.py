@@ -1,3 +1,4 @@
+import contextlib
 import json
 import time
 import hashlib
@@ -127,9 +128,31 @@ class ContextCanary:
         self.file_path = data_dir / filename
         self.incidents_path = data_dir / "incidents.json"
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock_depth = 0
         self.state: Dict[str, Any] = self._load()
         self.rolling_history: List[Dict[str, Any]] = self.state.get("rolling_history", [])
         self.high_latency_window_violations: int = self.state.get("high_latency_window_violations", 0)
+
+    @contextlib.contextmanager
+    def _transaction(self):
+        """Hold the inter-process lock across reload-mutate-save (re-entrant),
+        so concurrent processes don't overwrite each other's canary state."""
+        if self._lock_depth:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
+        with file_lock(self.file_path):
+            self._lock_depth = 1
+            try:
+                self.state = self._load()
+                self.rolling_history = self.state.get("rolling_history", [])
+                self.high_latency_window_violations = self.state.get("high_latency_window_violations", 0)
+                yield
+            finally:
+                self._lock_depth = 0
 
     def _load(self) -> Dict[str, Any]:
         loaded = load_json_typed(self.file_path, dict)
@@ -185,6 +208,10 @@ class ContextCanary:
             atomic_write_json(self.incidents_path, incidents)
 
     def record_eligible_turn(self, metrics: Dict[str, Any]) -> bool:
+        with self._transaction():
+            return self._record_eligible_turn_locked(metrics)
+
+    def _record_eligible_turn_locked(self, metrics: Dict[str, Any]) -> bool:
         """
         Evaluates turn metrics against unified SLOs:
         - Instant Failures: critical_fidelity < 1.0, critical_provenance < 1.0, workspace_leaks > 0, catastrophic_errors > 0.
@@ -240,6 +267,10 @@ class ContextCanary:
         return True
 
     def promote_stage(self) -> Tuple[bool, str]:
+        with self._transaction():
+            return self._promote_stage_locked()
+
+    def _promote_stage_locked(self) -> Tuple[bool, str]:
         curr = self.state["current_stage"]
         if curr >= 5:
             return False, "Already at maximum Stage 5 (100% Production Default)."
@@ -257,6 +288,10 @@ class ContextCanary:
         return True, f"Promoted to Stage {curr + 1} ({self.CANARY_STAGES[curr + 1]['name']})."
 
     def trigger_rollback(self, reason: str, metrics: Optional[Dict[str, Any]] = None):
+        with self._transaction():
+            self._trigger_rollback_locked(reason, metrics)
+
+    def _trigger_rollback_locked(self, reason: str, metrics: Optional[Dict[str, Any]] = None):
         self.log_incident(reason, metrics or {})
         self.state["current_stage"] = 0
         self.state["fresh_stage_turns"] = 0
